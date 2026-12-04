@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysBetween, formatDay, parseDay, shiftDays } from './dates'
+import { daysBetween, formatDay, parseDay, parseHm, shiftDays } from './dates'
 
 /*
  * Даты-строки (novagrid-038): строгий разбор ISO/русского формата,
@@ -30,6 +30,24 @@ describe('parseDay', () => {
     expect(parseDay('2026.10.27')).toBeNull() // точки не в русском порядке
     expect(parseDay('1.2')).toBeNull() // это число, не дата
     expect(parseDay('')).toBeNull()
+  })
+})
+
+describe('parseHm (время-только, novagrid-073)', () => {
+  it('«ЧЧ:ММ» без даты — ячейка-время', () => {
+    expect(parseHm('14:30')).toEqual({ h: 14, m: 30 })
+    expect(parseHm('9:05')).toEqual({ h: 9, m: 5 })
+    expect(parseHm('00:00')).toEqual({ h: 0, m: 0 })
+  })
+
+  it('мусор и даты — не время-только', () => {
+    expect(parseHm('24:00')).toBeNull()
+    expect(parseHm('10:60')).toBeNull()
+    expect(parseHm('2026-12-04')).toBeNull()
+    expect(parseHm('2026-12-04 14:30')).toBeNull()
+    expect(parseHm('14:30:00')).toBeNull()
+    expect(parseHm('14,30')).toBeNull()
+    expect(parseHm('')).toBeNull()
   })
 })
 

@@ -145,6 +145,69 @@ describe('excel: запись .xlsx со стилями', () => {
   })
 })
 
+describe('excel: даты и время — чтение и запись не бьют их (novagrid-073)', () => {
+  it('время-только (сериал < 1) читается «ЧЧ:ММ», без мусорной даты 1899 года', async () => {
+    const wb = new ExcelJS.Workbook()
+    const ws = wb.addWorksheet('L')
+    ws.getCell(1, 1).value = 14.5 / 24 // как пишет Excel: сериал 0.6041…
+    ws.getCell(1, 1).numFmt = 'hh:mm'
+    ws.getCell(2, 1).value = 0
+    ws.getCell(2, 1).numFmt = 'hh:mm'
+    const sheets = await xlsxToSheets(await xlsxRoundBuffer(wb))
+    expect(getCell(sheets[0].sheet, 0, 0)).toBe('14:30')
+    expect(getCell(sheets[0].sheet, 1, 0)).toBe('00:00')
+  })
+
+  it('запись: даты/время — настоящие Date-ячейки Excel, не текст', async () => {
+    let sheet = createSheet()
+    sheet = withCell(sheet, 0, 0, '2026-12-04')
+    sheet = withCell(sheet, 1, 0, '2026-12-04 14:30')
+    sheet = withCell(sheet, 2, 0, '27.10.2026')
+    sheet = withCell(sheet, 3, 0, '14:30')
+    sheet = withCell(sheet, 4, 0, 'не дата')
+    const buffer = await sheetsToXlsx([{ name: 'L', sheet }])
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(buffer)
+    const ws = wb.getWorksheet('L')!
+    expect(ws.getCell(1, 1).value).toBeInstanceOf(Date)
+    expect(ws.getCell(1, 1).numFmt).toBe('yyyy-mm-dd')
+    expect(ws.getCell(2, 1).value).toBeInstanceOf(Date)
+    expect(ws.getCell(2, 1).numFmt).toBe('yyyy-mm-dd hh:mm')
+    expect(ws.getCell(3, 1).value).toBeInstanceOf(Date) // ру-формат тоже дата
+    expect(ws.getCell(3, 1).numFmt).toBe('dd.mm.yyyy')
+    expect(ws.getCell(4, 1).value).toBeInstanceOf(Date)
+    expect(ws.getCell(4, 1).numFmt).toBe('hh:mm')
+    expect(ws.getCell(5, 1).value).toBe('не дата') // текст остаётся текстом
+    // круг книга → файл → книга: значения не бьются (ру-формат нормализуется
+    // в ISO — так читаются даты и из чужих файлов)
+    const back = await xlsxToSheets(buffer)
+    expect(getCell(back[0].sheet, 0, 0)).toBe('2026-12-04')
+    expect(getCell(back[0].sheet, 1, 0)).toBe('2026-12-04 14:30')
+    expect(getCell(back[0].sheet, 2, 0)).toBe('2026-10-27')
+    expect(getCell(back[0].sheet, 3, 0)).toBe('14:30')
+    expect(getCell(back[0].sheet, 4, 0)).toBe('не дата')
+  })
+
+  it('запись: даты до 1900-03-01 остаются текстом (exceljs врёт сериалом на день)', async () => {
+    let sheet = createSheet()
+    sheet = withCell(sheet, 0, 0, '1900-01-15')
+    const buffer = await sheetsToXlsx([{ name: 'L', sheet }])
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(buffer)
+    expect(wb.getWorksheet('L')!.getCell(1, 1).value).toBe('1900-01-15')
+  })
+
+  it('запись: явный формат числа у стиля — ячейка-дата остаётся строкой', async () => {
+    let sheet = createSheet()
+    sheet = withCell(sheet, 0, 0, '2026-12-04')
+    sheet.styles.set(cellKey(0, 0), { fmt: 'money' })
+    const buffer = await sheetsToXlsx([{ name: 'L', sheet }])
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(buffer)
+    expect(wb.getWorksheet('L')!.getCell(1, 1).value).toBe('2026-12-04')
+  })
+})
+
 describe('excel: чтение .ods (свой парсер novagrid-040)', () => {
   it('несколько листов → вкладки; кириллица/числа/даты-ISO; пустые не хранятся', async () => {
     const wb = XLSX.utils.book_new()

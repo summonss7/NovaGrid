@@ -11,6 +11,9 @@
  * листа — стили (начертания, шрифт/размер, цвета, выравнивание, перенос,
  * формат числа, границы), ширины колонок, закрепление и объединения;
  * .ods — собственный writer в ods.ts в пределах поддержки формата.
+ * novagrid-073: даты/время читаются и пишутся честно — время-только
+ * сериалом < 1 не превращается в мусорную дату 1899 года, а при записи
+ * даты становятся настоящими Date-ячейками Excel (не текстом).
  */
 
 import ExcelJS from 'exceljs'
@@ -31,6 +34,7 @@ import {
 } from '../core/sheet'
 import { MIN_COLS, MIN_ROWS } from '../core/sheet'
 import { formulaResultForSave, isFormulaRaw } from '../formula/engine'
+import { parseDay, parseHm } from '../formula/dates'
 import { sanitizeSheetName, uniqueTabName, type SheetWire } from '../core/workbook'
 
 export { odsToSheets } from './ods'
@@ -45,8 +49,12 @@ function cellValueToString(value: unknown): string {
   if (typeof value === 'string') return value
   if (typeof value === 'boolean') return value ? 'ИСТИНА' : 'ЛОЖЬ'
   if (value instanceof Date) {
-    const date = value.toISOString().slice(0, 10)
-    const time = value.toISOString().slice(11, 16)
+    const iso = value.toISOString()
+    const date = iso.slice(0, 10)
+    const time = iso.slice(11, 16)
+    // время-только: Excel хранит его сериалом < 1 (даты до 1899-12-31);
+    // раньше такие ячейки читались как «1899-12-30 14:30» (novagrid-073)
+    if (value.getTime() < -2209075200000) return time
     return time === '00:00' ? date : `${date} ${time}`
   }
   if (typeof value === 'object') {
@@ -415,6 +423,31 @@ function toArrayBuffer(out: unknown): ArrayBuffer {
   throw new Error('Неожиданный тип буфера ExcelJS')
 }
 
+/** Сериал Excel (дней с 1899-12-30): до 61 (1900-03-01) exceljs врёт на день. */
+const XLSX_MIN_DATE_SERIAL = 61
+
+/**
+ * Строка-дата модели → настоящая ячейка-дата Excel (novagrid-073): иначе
+ * даты сохранялись текстом и Excel терял их семантику («бьёт дату»). Даты
+ * и время распознаёт тот же разбор, что и арифметика формул (parseDay);
+ * формат отображения повторяет текст модели (ISO или «ДД.ММ.ГГГГ»).
+ * null — не дата (пишется как раньше: строкой).
+ */
+function rawToDateCell(raw: string): { date: Date; numFmt: string } | null {
+  const day = parseDay(raw)
+  if (day) {
+    const date = day.time
+      ? new Date(Date.UTC(day.y, day.m - 1, day.d, Number(day.time.slice(0, 2)), Number(day.time.slice(3))))
+      : new Date(Date.UTC(day.y, day.m - 1, day.d))
+    if (25569 + date.getTime() / 86_400_000 < XLSX_MIN_DATE_SERIAL) return null
+    const dayFmt = day.ru ? 'dd.mm.yyyy' : 'yyyy-mm-dd'
+    return { date, numFmt: day.time ? `${dayFmt} hh:mm` : dayFmt }
+  }
+  const hm = parseHm(raw)
+  if (hm) return { date: new Date(Date.UTC(1899, 11, 30, hm.h, hm.m)), numFmt: 'hh:mm' }
+  return null
+}
+
 export async function sheetsToXlsx(sheets: readonly SheetWire[]): Promise<ArrayBuffer> {
   const wb = new ExcelJS.Workbook()
   const used = new Set<string>()
@@ -441,21 +474,39 @@ export async function sheetsToXlsx(sheets: readonly SheetWire[]): Promise<ArrayB
       if (m.r2 > extentRow) extentRow = m.r2
       if (m.c2 > extentCol) extentCol = m.c2
     }
-    // матрица значений: числа — числами, пусто — null (не пустая строка);
-    // формулы — null в матрице (записываются ниже объектом {formula, result})
+    // матрица значений: числа — числами, даты — Date (ниже, как формулы),
+    // пусто — null (не пустая строка); формулы — null в матрице
+    // (записываются ниже объектом {formula, result})
     const matrix: (string | number | null)[][] = []
     const formulaCells: { r: number; c: number }[] = []
+    const dateCells: { r: number; c: number; date: Date; numFmt: string }[] = []
     for (let r = 0; r <= lastRow; r++) {
       const row: (string | number | null)[] = []
       for (let c = 0; c <= lastCol; c++) {
         const raw = sheet.cells.get(cellKey(r, c)) ?? ''
+        if (raw === '') {
+          row.push(null)
+          continue
+        }
         if (isFormulaRaw(raw)) {
           formulaCells.push({ r, c })
           row.push(null)
           continue
         }
         const num = parseNumber(raw)
-        row.push(raw === '' ? null : num !== null ? num : raw)
+        if (num !== null) {
+          row.push(num)
+          continue
+        }
+        // дата/время — настоящими ячейками-датами; явный формат числа
+        // (money/percent) важнее — такая ячейка остаётся строкой
+        const date = sheet.styles.get(cellKey(r, c))?.fmt ? null : rawToDateCell(raw)
+        if (date) {
+          dateCells.push({ r, c, ...date })
+          row.push(null)
+          continue
+        }
+        row.push(raw)
       }
       matrix.push(row)
     }
@@ -480,6 +531,15 @@ export async function sheetsToXlsx(sheets: readonly SheetWire[]): Promise<ArrayB
       const { result, canonical } = formulaResultForSave(sheet, fc.r, fc.c)
       const raw = sheet.cells.get(cellKey(fc.r, fc.c)) ?? '='
       cell.value = { formula: canonical ?? raw.slice(1), result }
+    }
+
+    // даты/время — Date-ячейки с форматом отображения (novagrid-073):
+    // после объединений (как формулы) и до стилей — стиль с fmt не пишется
+    // на дату (модель это исключает), остальные атрибуты стилей не мешают
+    for (const dc of dateCells) {
+      const cell = ws.getCell(dc.r + 1, dc.c + 1)
+      cell.value = dc.date
+      cell.numFmt = dc.numFmt
     }
 
     // стили применяются координатно после значений; ячейка без значения,

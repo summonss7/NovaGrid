@@ -14,6 +14,8 @@
  * размер, цвета, выравнивание, перенос, границы, форматы чисел), объединения,
  * ширины колонок и закрепление (settings.xml, понимает LibreOffice; Excel
  * закрепление из .ods не читает — ограничение описано в справке F1).
+ * Даты/время пишутся типизированными ячейками (novagrid-073): раньше
+ * уходили строками и теряли семантику даты в LibreOffice/Excel.
  *
  * Даты читаются из office:date-value как записаны («наивно», без таймзоны) —
  * прежний путь через Date уезжал на смещение локали в датах со временем.
@@ -44,6 +46,7 @@ import {
 } from '../core/sheet'
 import { sanitizeSheetName, uniqueTabName, type SheetWire } from '../core/workbook'
 import { formulaResultForSave, isFormulaRaw } from '../formula/engine'
+import { parseDay, parseHm } from '../formula/dates'
 
 /* ── XML-утилиты ─────────────────────────────────────────────────────── */
 
@@ -214,20 +217,63 @@ function dataStyleName(fmt: CellFormat): string {
   return NS_PREFIX + (fmt === 'money' ? 'm' : fmt === 'percent' ? 'p' : 'n')
 }
 
-/** Элемент number:* для формата числа (десятичные 2, как отображает грид). */
-function dataStyleXml(fmt: CellFormat): string {
+/** Имена стилей данных дат/времени (novagrid-073) — отображение повторяет текст модели. */
+const DATE_STYLES = {
+  iso: `${NS_PREFIX}di`,
+  isoTime: `${NS_PREFIX}dit`,
+  ru: `${NS_PREFIX}dr`,
+  ruTime: `${NS_PREFIX}drt`,
+  time: `${NS_PREFIX}t`,
+} as const
+
+/** Элемент number:* по имени стиля данных: наши форматы чисел + даты/время. */
+function dataStyleXml(name: string): string {
   const num =
     '<number:number number:decimal-places="2" number:min-decimal-places="2"' +
     ' number:min-integer-digits="1"'
-  if (fmt === 'percent')
-    return `<number:percentage-style style:name="${dataStyleName(fmt)}">${num}/><number:text>%</number:text></number:percentage-style>`
-  if (fmt === 'money')
-    return (
-      `<number:currency-style style:name="${dataStyleName(fmt)}">${num}/>` +
-      '<number:text>\u00a0</number:text><number:currency-symbol>₽</number:currency-symbol>' +
-      '</number:currency-style>'
-    )
-  return `<number:number-style style:name="${dataStyleName(fmt)}">${num} number:grouping="true"/></number:number-style>`
+  // даты: «длинный» стиль — год/месяц/день/часы/минуты в две цифры
+  const el = (n: string) => `<number:${n} number:style="long"/>`
+  switch (name) {
+    case dataStyleName('percent'):
+      return `<number:percentage-style style:name="${name}">${num}/><number:text>%</number:text></number:percentage-style>`
+    case dataStyleName('money'):
+      return (
+        `<number:currency-style style:name="${name}">${num}/>` +
+        '<number:text>\u00a0</number:text><number:currency-symbol>₽</number:currency-symbol>' +
+        '</number:currency-style>'
+      )
+    case dataStyleName('number'):
+      return `<number:number-style style:name="${name}">${num} number:grouping="true"/></number:number-style>`
+    case DATE_STYLES.iso:
+      return (
+        `<number:date-style style:name="${name}">${el('year')}<number:text>-</number:text>` +
+        `${el('month')}<number:text>-</number:text>${el('day')}</number:date-style>`
+      )
+    case DATE_STYLES.isoTime:
+      return (
+        `<number:date-style style:name="${name}">${el('year')}<number:text>-</number:text>` +
+        `${el('month')}<number:text>-</number:text>${el('day')}<number:text> </number:text>` +
+        `${el('hours')}<number:text>:</number:text>${el('minutes')}</number:date-style>`
+      )
+    case DATE_STYLES.ru:
+      return (
+        `<number:date-style style:name="${name}">${el('day')}<number:text>.</number:text>` +
+        `${el('month')}<number:text>.</number:text>${el('year')}</number:date-style>`
+      )
+    case DATE_STYLES.ruTime:
+      return (
+        `<number:date-style style:name="${name}">${el('day')}<number:text>.</number:text>` +
+        `${el('month')}<number:text>.</number:text>${el('year')}<number:text> </number:text>` +
+        `${el('hours')}<number:text>:</number:text>${el('minutes')}</number:date-style>`
+      )
+    case DATE_STYLES.time:
+      return (
+        `<number:time-style style:name="${name}">${el('hours')}<number:text>:</number:text>` +
+        `${el('minutes')}</number:time-style>`
+      )
+    default:
+      return ''
+  }
 }
 
 /** Базовые единицы грида (px) → длина ODF (pt, 2 знака). */
@@ -248,7 +294,11 @@ function cellBordersXml(borders: CellBorders): string {
 }
 
 /** Стиль ячейки модели → элемент style:style семейства table-cell. */
-function cellStyleXml(name: string, style: CellStyle): string {
+function cellStyleXml(
+  name: string,
+  style: CellStyle,
+  dataStyle: string | undefined,
+): string {
   const parts: string[] = []
   const cellProps = [
     ...(style.bg ? [`fo:background-color="#${style.bg}"`] : []),
@@ -277,10 +327,11 @@ function cellStyleXml(name: string, style: CellStyle): string {
     ...(style.font === 'display' ? ['style:font-name="Montserrat"'] : []),
   ].join(' ')
   if (textProps) parts.push(`<style:text-properties ${textProps}/>`)
+  const data = dataStyle ?? (style.fmt ? dataStyleName(style.fmt) : undefined)
   return (
     `<style:style style:name="${name}" style:family="table-cell"` +
     ` style:parent-style-name="Default"` +
-    (style.fmt ? ` style:data-style-name="${dataStyleName(style.fmt)}"` : '') +
+    (data ? ` style:data-style-name="${data}"` : '') +
     `>${parts.join('')}</style:style>`
   )
 }
@@ -305,6 +356,39 @@ const ODF_MAX_ROW_REF = 1_048_576
 /** ODF-ссылка одной точки: [$]COL[$]ROW → .$A$1 / .A1. */
 function odfRefPart(colAbs: string, col: string, rowAbs: string, row: string): string {
   return `.${colAbs}${col}${rowAbs}${row}`
+}
+
+const pad2 = (n: number): string => String(n).padStart(2, '0')
+
+/**
+ * Строка-дата модели → атрибуты типизированной ячейки ODF (novagrid-073):
+ * раньше даты писались office:value-type="string" и теряли семантику
+ * в LibreOffice/Excel. Распознаёт тот же разбор, что арифметика формул
+ * (parseDay); null — не дата (пишется строкой, как раньше).
+ */
+function rawToDateAttrs(raw: string): { attrs: string; styleName: string } | null {
+  const day = parseDay(raw)
+  if (day) {
+    const d = `${String(day.y).padStart(4, '0')}-${pad2(day.m)}-${pad2(day.d)}`
+    const date = day.time ? `${d}T${day.time}:00` : d
+    return {
+      attrs: ` office:value-type="date" office:date-value="${date}"`,
+      styleName: day.ru
+        ? day.time
+          ? DATE_STYLES.ruTime
+          : DATE_STYLES.ru
+        : day.time
+          ? DATE_STYLES.isoTime
+          : DATE_STYLES.iso,
+    }
+  }
+  const hm = parseHm(raw)
+  if (hm)
+    return {
+      attrs: ` office:value-type="time" office:time-value="PT${hm.h}H${hm.m}M00S"`,
+      styleName: DATE_STYLES.time,
+    }
+  return null
 }
 
 /**
@@ -426,18 +510,23 @@ export async function sheetsToOds(sheets: readonly SheetWire[]): Promise<ArrayBu
   // дедупликация стилей по сигнатуре: имя_ce → xml, сигнатура → имя
   const styleNames = new Map<string, string>() // sig → ceName
   const styleXmls = new Map<string, string>() // ceName → xml
-  const fmtsUsed = new Set<CellFormat>()
+  const fmtsUsed = new Set<string>() // имена стилей данных: форматы + даты/время
   const widthNames = new Map<number, string>() // px → coName
 
-  const styleNameOf = (style: CellStyle | undefined): string | undefined => {
-    if (!style || Object.keys(style).length === 0) return undefined
-    const sig = JSON.stringify(style)
+  const styleNameOf = (
+    style: CellStyle | undefined,
+    dataStyle?: string,
+  ): string | undefined => {
+    const hasStyle = !!style && Object.keys(style).length > 0
+    if (!hasStyle && !dataStyle) return undefined
+    const sig = JSON.stringify({ s: style ?? null, d: dataStyle ?? null })
     const known = styleNames.get(sig)
     if (known) return known
     const name = `${CE_PREFIX}${styleNames.size + 1}`
     styleNames.set(sig, name)
-    styleXmls.set(name, cellStyleXml(name, style))
-    if (style.fmt) fmtsUsed.add(style.fmt)
+    styleXmls.set(name, cellStyleXml(name, style ?? {}, dataStyle))
+    const data = dataStyle ?? (style?.fmt ? dataStyleName(style.fmt) : undefined)
+    if (data) fmtsUsed.add(data)
     return name
   }
   const widthNameOf = (px: number): string => {
@@ -496,7 +585,11 @@ export async function sheetsToOds(sheets: readonly SheetWire[]): Promise<ArrayBu
       for (let cc = 0; cc <= plan.extentCol; cc++) {
         const key = cellKey(r, cc)
         const raw = sheet.cells.get(key) ?? ''
-        const styleName = styleNameOf(sheet.styles.get(key))
+        // дата/время (novagrid-073): типизированные ячейки ODF; явный
+        // формат числа у стиля ячейки важнее — такая ячейка остаётся строкой
+        const cellStyle = sheet.styles.get(key)
+        const dateCell = raw !== '' && !cellStyle?.fmt ? rawToDateAttrs(raw) : null
+        const styleName = styleNameOf(cellStyle, dateCell?.styleName)
         const master = plan.masters.get(key)
         const isCovered = plan.covered.has(key)
         if (raw === '' && !styleName && !master && !isCovered) {
@@ -535,6 +628,12 @@ export async function sheetsToOds(sheets: readonly SheetWire[]): Promise<ArrayBu
             cellsXml.push(
               `<table:table-cell${styleAttr}${spans}${formulaAttr} office:value-type="string">${odfTextBody(String(result))}</table:table-cell>`,
             )
+          continue
+        }
+        if (dateCell) {
+          cellsXml.push(
+            `<table:table-cell${styleAttr}${spans}${dateCell.attrs}>${odfTextBody(raw)}</table:table-cell>`,
+          )
           continue
         }
         const num = parseNumber(raw)

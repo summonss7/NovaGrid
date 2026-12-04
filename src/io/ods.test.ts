@@ -277,6 +277,31 @@ describe('ods: запись и круг книга → файл → книга (
     expect(cellText(s, 1, 0)).toBe('35')
   })
 
+  it('даты/время пишутся типизированными ячейками ODF и не теряют семантику (novagrid-073)', async () => {
+    let sheet = createSheet()
+    sheet = withCell(sheet, 0, 0, '2026-12-04')
+    sheet = withCell(sheet, 0, 1, '2026-12-04 14:30')
+    sheet = withCell(sheet, 0, 2, '27.10.2026')
+    sheet = withCell(sheet, 0, 3, '14:30')
+    sheet = withCell(sheet, 0, 4, 'не дата 2026')
+    const buffer = await sheetsToOds([{ name: 'L', sheet }])
+    // в файле — типизированные ячейки (LibreOffice/Excel видят даты), не строки
+    const zip = await JSZip.loadAsync(buffer)
+    const xml = await zip.file('content.xml')!.async('string')
+    expect(xml).toContain('office:value-type="date" office:date-value="2026-12-04"')
+    expect(xml).toContain('office:date-value="2026-12-04T14:30:00"')
+    expect(xml).toContain('office:value-type="time" office:time-value="PT14H30M00S"')
+    expect(xml).toContain('<number:date-style')
+    // круг книга → файл → книга: значения те же (ру-формат нормализуется в ISO)
+    const back = await odsToSheets(buffer)
+    const s = back[0].sheet
+    expect(s.cells.get(cellKey(0, 0))).toBe('2026-12-04')
+    expect(s.cells.get(cellKey(0, 1))).toBe('2026-12-04 14:30')
+    expect(s.cells.get(cellKey(0, 2))).toBe('2026-10-27')
+    expect(s.cells.get(cellKey(0, 3))).toBe('14:30')
+    expect(s.cells.get(cellKey(0, 4))).toBe('не дата 2026')
+  })
+
   it('без закрепления settings.xml не пишется и файл открывается', async () => {
     let sheet = createSheet()
     sheet = withCell(sheet, 0, 0, 'x')

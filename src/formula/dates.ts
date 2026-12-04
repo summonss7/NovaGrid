@@ -53,6 +53,16 @@ export function parseDay(text: string): DayParts | null {
   return { y, m: mo, d, time, ru: !iso }
 }
 
+/** Разбор «ЧЧ:ММ» без даты (ячейка-время); null — не время. */
+export function parseHm(text: string): { h: number; m: number } | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(text)
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h > 23 || min > 59) return null
+  return { h, m: min }
+}
+
 /** Дата в формате операнда (ISO или русский, время сохраняется). */
 export function formatDay(p: DayParts): string {
   const day = p.ru ? `${pad2(p.d)}.${pad2(p.m)}.${p.y}` : `${p.y}-${pad2(p.m)}-${pad2(p.d)}`
