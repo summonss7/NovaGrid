@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
 import { cellKey, createSheet, getCell, withCell } from '../core/sheet'
@@ -460,5 +461,28 @@ describe('novagrid-051: маппинг numFmt .xlsx → CellFormat', () => {
     const sheets = await xlsxToSheets(await xlsxRoundBuffer(wb))
     expect(sheets[0].sheet.styles.get(cellKey(0, 0))?.fmt).toBe('money')
     expect(sheets[0].sheet.styles.get(cellKey(0, 1))?.fmt).toBe('percent')
+  })
+})
+
+describe('novagrid-075: zip-книги, на которых падает ExcelJS (выгрузки 1С TDSheet)', () => {
+  function fixture075(): ArrayBuffer {
+    const buf = readFileSync('public/fixtures/tdsheet-xlsx-drawing.xlsx')
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+  }
+
+  it('.xlsx с пустым wsDr-рисунком: значения читаются через фолбэк SheetJS', async () => {
+    // ExcelJS на таком контейнере ловил «reading 'anchors'» — файл не открывался
+    const sheets = await xlsxToSheets(fixture075())
+    expect(sheets.map((s) => s.name)).toEqual(['TDSheet'])
+    expect(getCell(sheets[0].sheet, 0, 0)).toBe('Ведомость расчетов')
+    expect(getCell(sheets[0].sheet, 1, 1)).toBe('Поставщик')
+    expect(getCell(sheets[0].sheet, 2, 1)).toBe('1234.56')
+  })
+
+  it('.xls с xlsx-контентом (то же содержимое, чужое расширение) — читается', () => {
+    const sheets = xlsToSheets(fixture075())
+    expect(sheets.map((s) => s.name)).toEqual(['TDSheet'])
+    expect(getCell(sheets[0].sheet, 0, 0)).toBe('Ведомость расчетов')
+    expect(getCell(sheets[0].sheet, 2, 1)).toBe('1234.56')
   })
 })

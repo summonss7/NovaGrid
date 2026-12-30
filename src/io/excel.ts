@@ -244,7 +244,8 @@ function colWidthsOf(ws: ExcelJS.Worksheet): Map<number, number> | undefined {
   return out.size > 0 ? out : undefined
 }
 
-export async function xlsxToSheets(buffer: ArrayBuffer): Promise<SheetWire[]> {
+/** Чтение zip-книги через ExcelJS (стили, формулы, ширины, закрепление). */
+async function xlsxSheetsExcelJs(buffer: ArrayBuffer): Promise<SheetWire[]> {
   const wb = new ExcelJS.Workbook()
   await wb.xlsx.load(buffer)
   const out: SheetWire[] = []
@@ -409,6 +410,20 @@ function sheetsFromSheetJs(wb: XLSX.WorkBook, raw: boolean): SheetWire[] {
 
 export function xlsToSheets(buffer: ArrayBuffer): SheetWire[] {
   return sheetsFromSheetJs(XLSX.read(buffer, { type: 'array' }), false)
+}
+
+/** Чтение .xlsx/.xlsm и прочего zip-подобного: ExcelJS, при его сбое — SheetJS.
+ * Чужие генераторы (выгрузки 1С «TDSheet» и т.п., novagrid-075) кладут в
+ * контейнер детали, на которых ExcelJS падает — пустой wsDr-рисунок без
+ * якорей ловил «Cannot read properties of undefined (reading 'anchors')»
+ * и весь файл не открывался. Фолбэк SheetJS отдаёт значения как отображаются
+ * и объединения (как у пути .xls) — книга открывается вместо ошибки. */
+export async function xlsxToSheets(buffer: ArrayBuffer): Promise<SheetWire[]> {
+  try {
+    return await xlsxSheetsExcelJs(buffer)
+  } catch {
+    return sheetsFromSheetJs(XLSX.read(buffer, { type: 'array' }), false)
+  }
 }
 
 /* .ods читает собственный парсер src/io/ods.ts — значения + формулы
